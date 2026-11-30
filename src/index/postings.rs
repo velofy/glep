@@ -8,8 +8,10 @@ const MAGIC: &[u8; 8] = b"GLEPPOST";
 // files a `!` rule un-hides; bumping forces a one-time rebuild),
 // 5 = binary sniff widened to the searcher's 64 KB first buffer,
 // FLAG_TRANSCODE for UTF-16 BOM files and FLAG_NUL_LATE (every entry's
-// flags must be recomputed).
-const VERSION: u32 = 5;
+// flags must be recomputed),
+// 6 = manifest entries record `racy_hash` for files modified within
+// RACY_SLACK of a sweep so same-size edits in one clock tick cannot hide.
+const VERSION: u32 = 6;
 const HEADER: usize = 24; // magic 8 + version 4 + count 4 + generation 8
 const ENTRY: usize = 16; // trigram 4 + offset 8 + len 4
 
@@ -50,7 +52,9 @@ pub struct Malformed;
 /// Warn that a posting blob failed to decode; its trigram then counts as
 /// empty.
 pub fn report_corrupt() {
-    eprintln!("glep: postings blob corrupt; treating trigram as empty (run: glep index)");
+    crate::messages::stderr_line(format_args!(
+        "glep: postings blob corrupt; treating trigram as empty (run: glep index)"
+    ));
 }
 
 /// The next id delta of a posting blob, advancing `blob` past it; None

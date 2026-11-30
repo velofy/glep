@@ -26,10 +26,10 @@ impl Timings {
         if self.enabled {
             let mut total = 0.0;
             for (name, ms) in &self.stages {
-                eprintln!("glep timing: {name} {ms:.1}ms");
+                crate::messages::stderr_line(format_args!("glep timing: {name} {ms:.1}ms"));
                 total += ms;
             }
-            eprintln!("glep timing: total {total:.1}ms");
+            crate::messages::stderr_line(format_args!("glep timing: total {total:.1}ms"));
         }
     }
 }

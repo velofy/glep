@@ -1991,10 +1991,10 @@ impl Printer {
         let slot = d.idx & self.ring_mask;
         if self.ring[slot].is_some() {
             // release-mode tripwire for the ring-capacity invariant
-            eprintln!(
+            crate::messages::stderr_line(format_args!(
                 "GLEP BUG: ring slot {slot} (idx {}) overwritten; next={} mask={}",
                 d.idx, self.next, self.ring_mask
-            );
+            ));
             std::process::abort();
         }
         self.ring[slot] = Some(d.res);
@@ -2202,13 +2202,16 @@ fn run_impl<M: Matcher + Clone + Send + Sync>(
         // Which search path ran, and the pool's width: tests use it to
         // prove the worker pool is exercised with the expected workers.
         if files.len() <= SMALL_WORKLOAD {
-            eprintln!("glep timing: search path small ({} files)", files.len());
+            crate::messages::stderr_line(format_args!(
+                "glep timing: search path small ({} files)",
+                files.len()
+            ));
         } else {
-            eprintln!(
+            crate::messages::stderr_line(format_args!(
                 "glep timing: search path pool ({} files, {} workers)",
                 files.len(),
                 pool_workers(opts, files.len())
-            );
+            ));
         }
     }
     let mut printer = if files.len() <= SMALL_WORKLOAD {

@@ -1499,18 +1499,18 @@ pub fn sweep_bulk_listing<'a>(
         None
     };
     if timing {
-        eprintln!(
+        crate::messages::stderr_line(format_args!(
             "glep timing: walk scope {:.1}ms, merge {:.1}ms, assemble {:.1}ms (dirty: {dirty})",
             t_walked.duration_since(t_scope).as_secs_f64() * 1000.0,
             t_merged.duration_since(t_walked).as_secs_f64() * 1000.0,
             t_merged.elapsed().as_secs_f64() * 1000.0
-        );
+        ));
     }
     if std::env::var_os("GLEP_DEBUG_PRUNE").is_some() {
-        eprintln!(
+        crate::messages::stderr_line(format_args!(
             "glep debug: listing walk rescanned {} dirs",
             rescans.into_inner()
-        );
+        ));
     }
     Ok(ListingOutcome {
         files,

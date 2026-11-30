@@ -35,7 +35,7 @@ fn main() {
         // closed pipe arrives as an EPIPE error instead of a signal.
         Err(e) if is_broken_pipe(&e) => std::process::exit(0),
         Err(e) => {
-            eprintln!("glep: {e}");
+            messages::stderr_line(format_args!("glep: {e}"));
             std::process::exit(2);
         }
     }

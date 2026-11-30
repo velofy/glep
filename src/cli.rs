@@ -1919,14 +1919,14 @@ where
         let ms = |a: std::time::Instant, b: std::time::Instant| {
             b.duration_since(a).as_secs_f64() * 1000.0
         };
-        eprintln!(
+        crate::messages::stderr_line(format_args!(
             "glep timing: cache load {:.1}ms, pruned walk {:.1}ms, save {:.1}ms, filter {:.1}ms, sort {:.1}ms",
             ms(t0, t1),
             ms(t1, t_walk),
             ms(t_walk, t_save),
             ms(t_save, t_filter),
             ms(t_filter, std::time::Instant::now())
-        );
+        ));
     }
     Some(CachedListing { files, tree })
 }
@@ -2465,7 +2465,7 @@ pub fn run() -> anyhow::Result<i32> {
         args.paths.push(cwd_rel.clone());
     }
     if args.debug || args.trace {
-        eprintln!(
+        crate::messages::stderr_line(format_args!(
             "glep: DEBUG cwd={} root={} threads={} pattern={:?}",
             cwd.display(),
             root.display(),
@@ -2473,7 +2473,7 @@ pub fn run() -> anyhow::Result<i32> {
                 .map(|t| t.to_string())
                 .unwrap_or_else(|| "auto".into()),
             args.pattern
-        );
+        ));
     }
 
     // Subcommand-style words in the pattern slot.
@@ -2484,10 +2484,10 @@ pub fn run() -> anyhow::Result<i32> {
                     return run_background_build(&root, args.max_filesize);
                 }
                 let idx = Index::build(&root, args.max_filesize)?;
-                eprintln!(
+                crate::messages::stderr_line(format_args!(
                     "glep: indexed {} files",
                     idx.manifest.live_entries().count()
-                );
+                ));
                 return Ok(0);
             }
             Some("status") => {
@@ -2652,16 +2652,17 @@ pub fn run() -> anyhow::Result<i32> {
     let first_sweep = if std::env::var_os("GLEP_SYNC_BUILD").is_none()
         && !root.join(".glep/manifest.bin").exists()
     {
+        let sweep_started = std::time::SystemTime::now();
         let swept = walk::sweep_unsorted(&root)?;
         timings.stage("first_sweep");
         let bytes: u64 = swept.iter().map(|m| m.size).sum();
         let deferred = bytes > background_build_min_bytes();
         if std::env::var_os("GLEP_TIMING").is_some() {
-            eprintln!(
+            crate::messages::stderr_line(format_args!(
                 "glep timing: unindexed tree {} files, {bytes} bytes ({} build)",
                 swept.len(),
                 if deferred { "background" } else { "inline" }
-            );
+            ));
         }
         if deferred {
             let result = run_from_sweep(
@@ -2681,7 +2682,7 @@ pub fn run() -> anyhow::Result<i32> {
             timings.finish();
             return result;
         }
-        Some(swept)
+        Some((swept, sweep_started))
     } else {
         None
     };

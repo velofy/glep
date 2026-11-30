@@ -1589,3 +1589,89 @@ fn small_trees_build_the_index_inline_on_the_first_query() {
         assert_eq!(d.join(".glep/manifest.bin").exists(), inline, "{min}");
     }
 }
+
+/// Issue #23: a closed stderr pipe must never cause `glep` to panic on
+/// `eprintln!` (index progress/completion, `--debug`, `GLEP_TIMING`, or
+/// per-file error messages), and a closed stdout pipe on `glep status` must
+/// exit 0 quietly.
+#[test]
+fn broken_stderr_pipe_never_panics() {
+    use std::io::Read;
+    let dir = corpus();
+    let bin = assert_cmd::cargo::cargo_bin("glep");
+
+    // Helper: spawn with stderr wired to a pipe whose read end is already
+    // closed, so every write to stderr immediately receives EPIPE.
+    let run_closed_stderr = |args: &[&str], timing: bool| -> std::process::Output {
+        let (r, w) = std::io::pipe().unwrap();
+        drop(r);
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.current_dir(dir.path())
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::from(w));
+        if timing {
+            cmd.env("GLEP_TIMING", "1");
+        }
+        cmd.output().unwrap()
+    };
+
+    // `glep index` reports completion on stderr: must finish building and exit 0.
+    let out = run_closed_stderr(&["index"], false);
+    assert_eq!(out.status.code(), Some(0), "glep index with broken stderr");
+    assert!(dir.path().join(".glep/manifest.bin").exists());
+
+    // `--debug` prints a debug line to stderr before searching: must still
+    // complete the search and exit 0.
+    let out = run_closed_stderr(&["--debug", "hello"], false);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "glep --debug with broken stderr"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("notes.txt:1:hello there"), "{stdout}");
+
+    // `GLEP_TIMING=1` emits timing lines to stderr: must still exit 0.
+    let out = run_closed_stderr(&["hello"], true);
+    assert_eq!(out.status.code(), Some(0), "GLEP_TIMING with broken stderr");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("notes.txt:1:hello there"), "{stdout}");
+
+    // Missing operand emits an error on stderr via `messages::error`, then
+    // continues searching the remaining operand and exits 2 (not a panic).
+    let out = run_closed_stderr(&["hello", "does_not_exist.txt", "notes.txt"], false);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "missing operand with broken stderr should exit 2 cleanly"
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("notes.txt:1:hello there"),
+        "search must not abort when stderr EPIPE occurs: {stdout}"
+    );
+
+    // `glep status` with a closed stdout pipe exits 0 quietly (no panic on stderr).
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    let mut child = std::process::Command::new(&bin)
+        .current_dir(dir.path())
+        .arg("status")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(w))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = child.wait().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.is_empty(), "glep status with broken stdout: {err}");
+    assert_eq!(status.code(), Some(0), "glep status with broken stdout");
+}
