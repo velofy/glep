@@ -95,3 +95,40 @@ fn queries_under_a_held_lock_see_deletions_and_edits() {
         assert_eq!(out.status.code(), Some(code), "{args:?}");
     }
 }
+
+/// Issue #54: a same-size edit landing within one filesystem clock tick
+/// (same mtime and size as when indexed) must still be seen by the next
+/// query, never hidden by the manifest's `(mtime_ns, size)` check.
+#[test]
+fn same_size_edit_with_same_mtime_is_visible_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "alpha_needle\n").unwrap();
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    // Build and query the index immediately (inline so manifest exists now).
+    glep(dir.path())
+        .env("GLEP_SYNC_BUILD", "1")
+        .arg("alpha_needle")
+        .assert()
+        .success()
+        .stdout("a.txt:1:alpha_needle\n");
+    assert!(dir.path().join(".glep/manifest.bin").exists());
+
+    // Rewrite with identical length and pin mtime back to the previous tick.
+    std::fs::write(&path, "omega_needle\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+
+    glep(dir.path())
+        .arg("omega_needle")
+        .assert()
+        .success()
+        .stdout("a.txt:1:omega_needle\n");
+    glep(dir.path()).arg("alpha_needle").assert().code(1);
+}

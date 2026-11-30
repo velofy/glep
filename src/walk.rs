@@ -453,7 +453,9 @@ pub fn sweep_unsorted(root: &Path) -> anyhow::Result<Vec<FileMeta>> {
                     // ".ignore/.rgignore deferral" is an expected, quiet
                     // fallback; only warn on real failures.
                     if !e.to_string().ends_with("deferring to the walker") {
-                        eprintln!("glep: bulk sweep failed ({e}), falling back to walker sweep");
+                        crate::messages::stderr_line(format_args!(
+                            "glep: bulk sweep failed ({e}), falling back to walker sweep"
+                        ));
                     }
                 }
             }
@@ -497,7 +499,9 @@ pub fn sweep_scoped_unsorted(root: &Path, prefixes: &[PathBuf]) -> anyhow::Resul
                 Ok(v) => return Ok(v),
                 Err(e) => {
                     if !e.to_string().ends_with("deferring to the walker") {
-                        eprintln!("glep: bulk sweep failed ({e}), falling back to walker sweep");
+                        crate::messages::stderr_line(format_args!(
+                            "glep: bulk sweep failed ({e}), falling back to walker sweep"
+                        ));
                     }
                 }
             }
@@ -532,7 +536,9 @@ pub fn sweep_scoped_listing(root: &Path, prefixes: &[PathBuf]) -> anyhow::Result
                 Ok((files, entered)) => return Ok(ScopedListing { files, entered }),
                 Err(e) => {
                     if !e.to_string().ends_with("deferring to the walker") {
-                        eprintln!("glep: bulk sweep failed ({e}), falling back to walker sweep");
+                        crate::messages::stderr_line(format_args!(
+                            "glep: bulk sweep failed ({e}), falling back to walker sweep"
+                        ));
                     }
                     return Ok(ScopedListing {
                         files: sweep_walker_scoped_unsorted(root, prefixes)?,
@@ -676,7 +682,9 @@ pub fn sweep_unfiltered(
                     return Ok(v);
                 }
                 Err(e) => {
-                    eprintln!("glep: bulk sweep failed ({e}), falling back to walker sweep");
+                    crate::messages::stderr_line(format_args!(
+                        "glep: bulk sweep failed ({e}), falling back to walker sweep"
+                    ));
                 }
             }
         }

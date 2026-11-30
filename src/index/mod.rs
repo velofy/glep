@@ -134,37 +134,104 @@ fn new_generation() -> u64 {
         .unwrap_or(1)
 }
 
+/// Nanosecond cutoff for racy-clean distrust: any file whose mtime is at or
+/// after `sweep_started - RACY_SLACK` (or 0) may receive a same-size edit in
+/// the same filesystem clock tick without its `(mtime_ns, size)` changing.
+fn racy_cutoff_ns(sweep_started: std::time::SystemTime) -> u128 {
+    sweep_started
+        .checked_sub(crate::dircache::RACY_SLACK)
+        .unwrap_or(std::time::UNIX_EPOCH)
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn is_racy(mtime_ns: u128, cutoff_ns: u128) -> bool {
+    mtime_ns == 0 || mtime_ns >= cutoff_ns
+}
+
+/// Deterministic 128-bit FNV-1a content hash for verifying racy entries.
+fn content_hash(bytes: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut h = OFFSET;
+    for &b in bytes {
+        h ^= b as u128;
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
 /// grep-searcher's first buffer (`DEFAULT_BUFFER_CAPACITY`): rg checks it
 /// for binary data before searching a single line, so a NUL in this
 /// window means the file can never produce output under the default
 /// quit detection.
 pub const BINARY_SNIFF: usize = 64 * 1024;
 
+struct IndexedFile {
+    flags: u8,
+    racy_hash: Option<u128>,
+    /// True when the file could not be read or its length differed from
+    /// `meta.size`: the entry is flagged live-scan-only for this query and
+    /// its stored size is invalidated so the next sweep re-indexes it.
+    untrusted: bool,
+}
+
 /// Read content and record trigrams unless the file is skip-flagged.
-/// Returns the flags to store for this entry.
+/// Returns the flags, optional racy content hash, and trust status to store
+/// for this entry.
 fn index_file(
     root: &Path,
     meta: &FileMeta,
     id: u32,
     max_filesize: u64,
+    racy: bool,
     map: &mut BTreeMap<u32, Vec<u32>>,
-) -> u8 {
+) -> IndexedFile {
     if meta.size > max_filesize {
-        return FLAG_SKIP_TOO_LARGE;
+        return IndexedFile {
+            flags: FLAG_SKIP_TOO_LARGE,
+            racy_hash: None,
+            untrusted: false,
+        };
     }
     let content = match std::fs::read(root.join(&meta.path)) {
         Ok(c) => c,
-        Err(_) => return FLAG_SKIP_TOO_LARGE, // unreadable: treat as live-scan-only
+        Err(_) => {
+            return IndexedFile {
+                flags: FLAG_SKIP_TOO_LARGE,
+                racy_hash: None,
+                untrusted: true, // unreadable: treat as live-scan-only, retry next sweep
+            };
+        }
     };
+    // Verify the read byte count matches the swept metadata: if the file was
+    // resized between sweep stat and read, do not trust potentially torn
+    // trigrams; live-scan this run and force a re-index on the next sweep.
+    if content.len() as u64 != meta.size {
+        return IndexedFile {
+            flags: FLAG_SKIP_TOO_LARGE,
+            racy_hash: None,
+            untrusted: true,
+        };
+    }
+    let racy_hash = racy.then(|| content_hash(&content));
     // A UTF-16 BOM precedes any NUL, so this check comes before the
     // binary sniff: raw UTF-16 bytes are NUL-heavy but rg transcodes the
     // file and searches it as text.
     if content.starts_with(&[0xFF, 0xFE]) || content.starts_with(&[0xFE, 0xFF]) {
-        return FLAG_TRANSCODE;
+        return IndexedFile {
+            flags: FLAG_TRANSCODE,
+            racy_hash,
+            untrusted: false,
+        };
     }
     let sniff = &content[..content.len().min(BINARY_SNIFF)];
     if memchr::memchr(0, sniff).is_some() {
-        return FLAG_SKIP_BINARY;
+        return IndexedFile {
+            flags: FLAG_SKIP_BINARY,
+            racy_hash,
+            untrusted: false,
+        };
     }
     let mut flags = 0;
     if content.len() > BINARY_SNIFF && memchr::memchr(0, &content[BINARY_SNIFF..]).is_some() {
@@ -173,7 +240,11 @@ fn index_file(
     for tri in trigram::extract(&content) {
         map.entry(tri).or_default().push(id);
     }
-    flags
+    IndexedFile {
+        flags,
+        racy_hash,
+        untrusted: false,
+    }
 }
 
 impl Index {
@@ -211,11 +282,12 @@ impl Index {
     }
 
     /// `build`, indexing `swept` (an unsorted full sweep of `root` this
-    /// process already ran) instead of sweeping again when given.
+    /// process already ran, paired with when that sweep started) instead of
+    /// sweeping again when given.
     fn build_swept(
         root: &Path,
         max_filesize: u64,
-        swept: Option<Vec<FileMeta>>,
+        swept: Option<(Vec<FileMeta>, std::time::SystemTime)>,
     ) -> anyhow::Result<Index> {
         let dir = root.join(".glep");
         Self::prepare_dir(&dir)?;
@@ -267,30 +339,47 @@ impl Index {
         root: &Path,
         max_filesize: u64,
         lock: Option<std::fs::File>,
-        swept: Option<Vec<FileMeta>>,
+        swept: Option<(Vec<FileMeta>, std::time::SystemTime)>,
     ) -> anyhow::Result<Index> {
         let dir = root.join(".glep");
         let generation = new_generation();
-        let metas = match swept {
+        let (metas, sweep_started) = match swept {
             // `walk::sweep`'s order: ids follow path order.
-            Some(mut v) => {
+            Some((mut v, started)) => {
                 v.sort_by(|a, b| a.path.cmp(&b.path));
-                v
+                (v, started)
             }
-            None => walk::sweep(root)?,
+            None => {
+                let started = std::time::SystemTime::now();
+                (walk::sweep(root)?, started)
+            }
         };
+        let cutoff_ns = racy_cutoff_ns(sweep_started);
         let mut man = Manifest::default();
         let mut map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for (n, meta) in metas.iter().enumerate() {
             if n > 0 && n % 5000 == 0 {
-                eprintln!("glep: indexed {n} files...");
+                crate::messages::stderr_line(format_args!("glep: indexed {n} files..."));
             }
             let id = man.add(meta);
-            let mut flags = index_file(root, meta, id, max_filesize, &mut map);
+            let res = index_file(
+                root,
+                meta,
+                id,
+                max_filesize,
+                is_racy(meta.mtime_ns, cutoff_ns),
+                &mut map,
+            );
+            let mut flags = res.flags;
             if meta.hidden {
                 flags |= FLAG_HIDDEN;
             }
-            man.entries[id as usize].flags = flags;
+            let entry = &mut man.entries[id as usize];
+            entry.flags = flags;
+            entry.racy_hash = res.racy_hash;
+            if res.untrusted {
+                entry.size = u64::MAX;
+            }
         }
         man.last_sweep_epoch = now_epoch();
         man.generation = generation;
@@ -316,12 +405,13 @@ impl Index {
     }
 
     /// `open_or_build`; a build indexes `swept` (an unsorted full sweep of
-    /// `root` this process already ran) when given, instead of sweeping
-    /// the tree a second time. An existing index ignores it.
+    /// `root` this process already ran, paired with when it started) when
+    /// given, instead of sweeping the tree a second time. An existing index
+    /// ignores it.
     pub fn open_or_build_swept(
         root: &Path,
         max_filesize: u64,
-        swept: Option<Vec<FileMeta>>,
+        swept: Option<(Vec<FileMeta>, std::time::SystemTime)>,
     ) -> anyhow::Result<Index> {
         let dir = root.join(".glep");
         let try_open = || -> anyhow::Result<(Manifest, Postings, Option<Postings>)> {
@@ -339,36 +429,91 @@ impl Index {
             Ok((man, main, delta))
         };
         if dir.join("manifest.bin").exists() {
-            let opened = try_open().or_else(|_| try_open());
-            match opened {
-                Ok((man, main, delta)) => {
-                    let (lock, read_only) = Self::acquire_lock(&dir);
+            // Acquire the lock BEFORE reading manifest/postings/delta when we
+            // may become a writer: otherwise a concurrent writer could commit
+            // a newer manifest or generation between our read and our lock,
+            // leaving us with a writable lock over a stale snapshot.
+            let (lock, read_only) = Self::acquire_lock(&dir);
+            if !read_only {
+                if !dir.join("manifest.bin").exists() {
+                    return Self::build_locked(root, max_filesize, lock, swept);
+                }
+                return match try_open() {
+                    Ok((man, main, delta)) => Ok(Index {
+                        root: root.to_path_buf(),
+                        dir,
+                        manifest: man,
+                        main: Some(main),
+                        delta,
+                        read_only: false,
+                        lock,
+                        swept_full: false,
+                        scope_presence: Vec::new(),
+                    }),
+                    Err(e) => {
+                        crate::messages::stderr_line(format_args!(
+                            "glep: index unreadable ({e}); rebuilding"
+                        ));
+                        Self::build_locked(root, max_filesize, lock, swept)
+                    }
+                };
+            }
+            // Lock is held by another glep (or index dir is read-only): open
+            // a consistent read-only snapshot, retrying once in case we hit
+            // the writer's atomic-rename window.
+            return match try_open().or_else(|_| try_open()) {
+                Ok((man, main, delta)) => Ok(Index {
+                    root: root.to_path_buf(),
+                    dir,
+                    manifest: man,
+                    main: Some(main),
+                    delta,
+                    read_only: true,
+                    lock: None,
+                    swept_full: false,
+                    scope_presence: Vec::new(),
+                }),
+                Err(_) => Err(IndexBusy.into()),
+            };
+        }
+        Self::prepare_dir(&dir)?;
+        let (lock, busy) = Self::acquire_lock(&dir);
+        if busy {
+            if dir.join("manifest.bin").exists() {
+                if let Ok((man, main, delta)) = try_open().or_else(|_| try_open()) {
                     return Ok(Index {
                         root: root.to_path_buf(),
                         dir,
                         manifest: man,
                         main: Some(main),
                         delta,
-                        read_only,
-                        lock,
+                        read_only: true,
+                        lock: None,
                         swept_full: false,
                         scope_presence: Vec::new(),
                     });
                 }
-                Err(e) => {
-                    // A busy lock means another glep is writing the index
-                    // right now (a build or a compaction): what failed to
-                    // read is its work in progress, not a broken index.
-                    let (lock, busy) = Self::acquire_lock(&dir);
-                    if busy {
-                        return Err(IndexBusy.into());
-                    }
-                    eprintln!("glep: index unreadable ({e}); rebuilding");
-                    return Self::build_locked(root, max_filesize, lock, swept);
-                }
+            }
+            return Err(IndexBusy.into());
+        }
+        // Re-check under the lock in case another glep finished building
+        // before we acquired it.
+        if dir.join("manifest.bin").exists() {
+            if let Ok((man, main, delta)) = try_open() {
+                return Ok(Index {
+                    root: root.to_path_buf(),
+                    dir,
+                    manifest: man,
+                    main: Some(main),
+                    delta,
+                    read_only: false,
+                    lock,
+                    swept_full: false,
+                    scope_presence: Vec::new(),
+                });
             }
         }
-        Self::build_swept(root, max_filesize, swept)
+        Self::build_locked(root, max_filesize, lock, swept)
     }
 
     /// `include_hidden = false` (the default, matching rg) drops entries
@@ -729,6 +874,8 @@ impl Index {
         if ttl_secs > 0 && now_epoch().saturating_sub(self.manifest.last_sweep_epoch) <= ttl_secs {
             return Ok(Vec::new());
         }
+        let sweep_started = std::time::SystemTime::now();
+        let cutoff_ns = racy_cutoff_ns(sweep_started);
         let swept = match scope {
             Some(s) => walk::sweep_scoped_unsorted(&self.root, s)?,
             None => walk::sweep_unsorted(&self.root)?,
@@ -802,21 +949,44 @@ impl Index {
         // differently: an ignore file gained or lost the `!` rule that
         // rescues them, which touches neither the file nor its mtime.
         let mut hidden_flips: Vec<(u32, bool)> = Vec::new();
+        // Previously racy entries whose content verified unchanged and whose
+        // mtime is now strictly older than the racy window: clear `racy_hash`
+        // so future sweeps need no content read.
+        let mut racy_clears: Vec<u32> = Vec::new();
         {
+            let root = &self.root;
             let chunk = (swept.len() / n_shards / 2).max(1024);
-            type Diff = (Vec<FileMeta>, Vec<u32>, Vec<(u32, bool)>);
+            type Diff = (Vec<FileMeta>, Vec<u32>, Vec<(u32, bool)>, Vec<u32>);
             let results: Vec<Diff> = swept
                 .par_chunks(chunk)
                 .map(|metas| {
                     let mut my_fresh = Vec::new();
                     let mut my_changed = Vec::new();
                     let mut my_flips = Vec::new();
+                    let mut my_clears = Vec::new();
                     for meta in metas {
                         let key = PathKey::new(&meta.path);
                         match shard_maps[key.shard(shard_mask)].get(&key) {
                             Some(e) => {
                                 seen[e.id as usize].store(1, std::sync::atomic::Ordering::Relaxed);
-                                if e.mtime_ns != meta.mtime_ns || e.size != meta.size {
+                                let mut changed =
+                                    e.mtime_ns != meta.mtime_ns || e.size != meta.size;
+                                if !changed {
+                                    if let Some(expected_hash) = e.racy_hash {
+                                        match std::fs::read(root.join(&meta.path)) {
+                                            Ok(bytes)
+                                                if bytes.len() as u64 == meta.size
+                                                    && content_hash(&bytes) == expected_hash =>
+                                            {
+                                                if !is_racy(meta.mtime_ns, cutoff_ns) {
+                                                    my_clears.push(e.id);
+                                                }
+                                            }
+                                            _ => changed = true,
+                                        }
+                                    }
+                                }
+                                if changed {
                                     my_fresh.push(meta.clone());
                                     my_changed.push(e.id);
                                 } else if (e.flags & FLAG_HIDDEN != 0) != meta.hidden {
@@ -826,13 +996,14 @@ impl Index {
                             None => my_fresh.push(meta.clone()), // brand new
                         }
                     }
-                    (my_fresh, my_changed, my_flips)
+                    (my_fresh, my_changed, my_flips, my_clears)
                 })
                 .collect();
-            for (f, c, h) in results {
+            for (f, c, h, r) in results {
                 fresh.extend(f);
                 changed_old_ids.extend(c);
                 hidden_flips.extend(h);
+                racy_clears.extend(r);
             }
         }
         let dead_ids: Vec<u32> = self
@@ -859,6 +1030,9 @@ impl Index {
                 *flags &= !FLAG_HIDDEN;
             }
         }
+        for &id in &racy_clears {
+            self.manifest.entries[id as usize].racy_hash = None;
+        }
 
         if self.read_only {
             // Nothing is written, but this query must not see what the
@@ -875,8 +1049,9 @@ impl Index {
             return Ok(fresh.into_iter().map(|m| m.path).collect());
         }
         if fresh.is_empty() && dead_ids.is_empty() {
-            // Flipped hidden flags must persist: later queries trust them.
-            let mut save = !hidden_flips.is_empty();
+            // Flipped hidden flags and cleared racy flags must persist: later
+            // queries trust them.
+            let mut save = !hidden_flips.is_empty() || !racy_clears.is_empty();
             // Only a full sweep may advance the freshness epoch.
             if !scoped {
                 self.manifest.last_sweep_epoch = now_epoch();
@@ -908,11 +1083,24 @@ impl Index {
         }
         for meta in &fresh {
             let id = self.manifest.add(meta);
-            let mut flags = index_file(&self.root, meta, id, max_filesize, &mut map);
+            let res = index_file(
+                &self.root,
+                meta,
+                id,
+                max_filesize,
+                is_racy(meta.mtime_ns, cutoff_ns),
+                &mut map,
+            );
+            let mut flags = res.flags;
             if meta.hidden {
                 flags |= FLAG_HIDDEN;
             }
-            self.manifest.entries[id as usize].flags = flags;
+            let entry = &mut self.manifest.entries[id as usize];
+            entry.flags = flags;
+            entry.racy_hash = res.racy_hash;
+            if res.untrusted {
+                entry.size = u64::MAX;
+            }
         }
         for ids in map.values_mut() {
             ids.sort_unstable();
@@ -1275,9 +1463,11 @@ mod tests {
             std::fs::write(dir.path().join("sub/.dot"), "hello dot").unwrap();
         }
         let plain = Index::build(a.path(), 1_048_576).unwrap();
+        let sweep_started = std::time::SystemTime::now();
         let mut swept = walk::sweep_unsorted(b.path()).unwrap();
         swept.reverse();
-        let pre = Index::open_or_build_swept(b.path(), 1_048_576, Some(swept)).unwrap();
+        let pre =
+            Index::open_or_build_swept(b.path(), 1_048_576, Some((swept, sweep_started))).unwrap();
         assert!(plain.swept_full() && pre.swept_full());
         let entries = |idx: &Index| -> Vec<(u32, PathBuf, u64, u8)> {
             idx.manifest
@@ -1297,7 +1487,12 @@ mod tests {
         }
         // An existing index ignores the presweep.
         drop(pre);
-        let reopened = Index::open_or_build_swept(b.path(), 1_048_576, Some(Vec::new())).unwrap();
+        let reopened = Index::open_or_build_swept(
+            b.path(),
+            1_048_576,
+            Some((Vec::new(), std::time::SystemTime::now())),
+        )
+        .unwrap();
         assert!(!reopened.swept_full());
         assert_eq!(entries(&reopened), entries(&plain));
     }
@@ -1858,5 +2053,220 @@ mod tests {
         // Bytes, not components: the sweep walkers never spell one file
         // two ways, so the diff needs no component-wise equality.
         assert!(PathKey::new(Path::new("src//a.rs")) != a);
+    }
+
+    /// Issue #54: a same-size rewrite landing inside the same filesystem
+    /// clock tick keeps both `(mtime_ns, size)`. Because the entry was
+    /// modified within `RACY_SLACK` of the sweep that indexed it, the index
+    /// re-verifies it by content and sees the new trigrams (both in normal
+    /// writable updates and in read-only updates).
+    #[test]
+    fn racy_same_size_edit_with_pinned_mtime_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("racy.txt");
+        std::fs::write(&path, "alpha_needle\n").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let mut idx = Index::build(dir.path(), 1_048_576).unwrap();
+        let entry = idx
+            .manifest
+            .live_entries()
+            .find(|e| e.path == Path::new("racy.txt"))
+            .unwrap();
+        assert!(
+            entry.racy_hash.is_some(),
+            "freshly written file must carry racy_hash"
+        );
+
+        // Rewrite with the exact same byte length and pin mtime back.
+        std::fs::write(&path, "omega_needle\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            "alpha_needle\n".len() as u64
+        );
+
+        // Read-only update while writer holds the lock must also flag it as
+        // fresh for live scanning and tombstone the stale entry in memory.
+        let mut ro = Index::open_or_build(dir.path(), 1_048_576).unwrap();
+        assert!(ro.read_only);
+        let extra = ro.update(1_048_576, 0).unwrap();
+        assert_eq!(extra, vec![PathBuf::from("racy.txt")]);
+        let old_plan = crate::plan::build("alpha_needle", true, Case::Sensitive);
+        assert!(ro
+            .candidates(&old_plan, Case::Sensitive, false, false)
+            .is_empty());
+
+        // Writable update re-indexes the new content.
+        idx.update(1_048_576, 0).unwrap();
+        let new_plan = crate::plan::build("omega_needle", true, Case::Sensitive);
+        assert_eq!(
+            idx.candidates(&new_plan, Case::Sensitive, false, false),
+            vec![PathBuf::from("racy.txt")]
+        );
+        assert!(idx
+            .candidates(&old_plan, Case::Sensitive, false, false)
+            .is_empty());
+    }
+
+    /// Files older than `RACY_SLACK` at build time need no `racy_hash`, and
+    /// a previously racy entry clears its `racy_hash` once a later sweep
+    /// verifies its content after the racy window has passed.
+    #[test]
+    fn racy_entry_graduates_to_clean_once_past_slack() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("old.txt");
+        let fresh_path = dir.path().join("fresh.txt");
+        std::fs::write(&old_path, "old_content\n").unwrap();
+        std::fs::write(&fresh_path, "fresh_content\n").unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+
+        let mut idx = Index::build(dir.path(), 1_048_576).unwrap();
+        let racy_of = |idx: &Index, name: &str| {
+            idx.manifest
+                .live_entries()
+                .find(|e| e.path == Path::new(name))
+                .unwrap()
+                .racy_hash
+        };
+        assert!(racy_of(&idx, "old.txt").is_none());
+        assert!(racy_of(&idx, "fresh.txt").is_some());
+
+        // Simulate `fresh.txt` aging past RACY_SLACK while staying unchanged.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fresh_path)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let aged_ns = std::fs::metadata(&fresh_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for e in &mut idx.manifest.entries {
+            if e.path == Path::new("fresh.txt") {
+                e.mtime_ns = aged_ns;
+            }
+        }
+        idx.update(1_048_576, 0).unwrap();
+        assert!(
+            racy_of(&idx, "fresh.txt").is_none(),
+            "unchanged file past RACY_SLACK must clear racy_hash"
+        );
+        drop(idx);
+        let reopened = Index::open_or_build(dir.path(), 1_048_576).unwrap();
+        assert!(
+            racy_of(&reopened, "fresh.txt").is_none(),
+            "cleared racy_hash must persist"
+        );
+    }
+
+    /// If a file's size changed between sweep stat and `index_file`'s read,
+    /// `index_file` refuses to trust potentially torn trigrams: it marks the
+    /// entry live-scan-only (`FLAG_SKIP_TOO_LARGE`) and `untrusted` so the
+    /// next sweep re-indexes it cleanly.
+    #[test]
+    fn index_file_distrusts_size_mismatch_during_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("grow.txt"), "hello_world_resized\n").unwrap();
+        let meta = FileMeta {
+            path: PathBuf::from("grow.txt"),
+            mtime_ns: 100,
+            size: 5, // stale swept size
+            hidden: false,
+        };
+        let mut map = BTreeMap::new();
+        let res = index_file(dir.path(), &meta, 0, 1_048_576, false, &mut map);
+        assert_eq!(res.flags, FLAG_SKIP_TOO_LARGE);
+        assert!(res.untrusted);
+        assert!(res.racy_hash.is_none());
+        assert!(map.is_empty(), "torn read must not record trigrams");
+    }
+
+    /// `open_or_build` acquires the writer lock BEFORE reading the manifest
+    /// and postings: concurrent writers racing updates and compaction never
+    /// open a stale manifest under a writer lock, never clobber each other
+    /// with a mismatched generation, and never lose updates once settled.
+    #[test]
+    fn open_or_build_acquires_lock_before_reading_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.path().join(format!("base_{i:02}.txt")), "base_needle\n").unwrap();
+        }
+        Index::build(dir.path(), 1_048_576).unwrap();
+
+        let root = dir.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for t in 0..6usize {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..8usize {
+                    let fname = format!("t{t}_r{round}.txt");
+                    // Large enough on some rounds to trigger compaction.
+                    let body = if round % 3 == 0 {
+                        (0..200)
+                            .map(|k| format!("tok_{t}_{round}_{k} "))
+                            .collect::<String>()
+                    } else {
+                        format!("tok_{t}_{round}_needle\n")
+                    };
+                    std::fs::write(root.join(&fname), body).unwrap();
+                    match Index::open_or_build(&root, 1_048_576) {
+                        Ok(mut idx) => {
+                            let _ = idx.update(1_048_576, 0).unwrap();
+                        }
+                        Err(e) if e.is::<IndexBusy>() => {}
+                        Err(e) => panic!("unexpected open_or_build error: {e}"),
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // On-disk manifest and postings must have matching generations (never
+        // corrupted by a stale writer overwriting a newer compaction).
+        let man = manifest::Manifest::load(&root.join(".glep/manifest.bin")).unwrap();
+        let post = postings::Postings::open(&root.join(".glep/postings.bin")).unwrap();
+        assert_eq!(man.generation, post.generation());
+
+        // Final update catches any file written during a read-only turn.
+        let mut idx = Index::open_or_build(&root, 1_048_576).unwrap();
+        assert!(!idx.read_only);
+        idx.update(1_048_576, 0).unwrap();
+        for t in 0..6usize {
+            for round in 0..8usize {
+                let needle = if round % 3 == 0 {
+                    format!("tok_{t}_{round}_199")
+                } else {
+                    format!("tok_{t}_{round}_needle")
+                };
+                let plan = crate::plan::build(&needle, true, Case::Sensitive);
+                assert_eq!(
+                    idx.candidates(&plan, Case::Sensitive, false, false),
+                    vec![PathBuf::from(format!("t{t}_r{round}.txt"))],
+                    "missing {needle}"
+                );
+            }
+        }
     }
 }

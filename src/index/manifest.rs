@@ -28,6 +28,12 @@ pub struct FileEntry {
     pub mtime_ns: u128,
     pub size: u64,
     pub flags: u8,
+    /// Content hash recorded when the entry's mtime fell within `RACY_SLACK`
+    /// of the sweep that indexed it (or was 0). While `Some`, the next sweep
+    /// re-verifies the file by content instead of trusting `(mtime_ns, size)`,
+    /// catching same-size edits made within one filesystem clock tick. Cleared
+    /// once a later sweep verifies the content after the racy window has passed.
+    pub racy_hash: Option<u128>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -47,6 +53,7 @@ impl Manifest {
             mtime_ns: meta.mtime_ns,
             size: meta.size,
             flags: 0,
+            racy_hash: None,
         });
         id
     }

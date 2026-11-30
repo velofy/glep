@@ -27,12 +27,26 @@ pub fn errored() -> bool {
     ERRORED.load(Ordering::Relaxed)
 }
 
+/// Write one line to stderr without panicking on a broken pipe (or closed
+/// stderr). Diagnostic, progress, and timing messages are best-effort: a
+/// gone stderr reader must never panic or abort an in-progress index build
+/// or search.
+pub fn stderr_line(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    match writeln!(err, "{args}") {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(_) => {}
+    }
+}
+
 /// Report a per-file or per-walk error: sets the errored flag, prints
 /// `glep: <msg>` unless --no-messages.
 pub fn error(msg: impl std::fmt::Display) {
     ERRORED.store(true, Ordering::Relaxed);
     if MESSAGES.load(Ordering::Relaxed) {
-        eprintln!("glep: {msg}");
+        stderr_line(format_args!("glep: {msg}"));
     }
 }
 
@@ -40,7 +54,7 @@ pub fn error(msg: impl std::fmt::Display) {
 /// --no-messages or --no-ignore-messages, and leaves the exit code alone.
 pub fn ignore_warning(msg: impl std::fmt::Display) {
     if MESSAGES.load(Ordering::Relaxed) && IGNORE_MESSAGES.load(Ordering::Relaxed) {
-        eprintln!("glep: {msg}");
+        stderr_line(format_args!("glep: {msg}"));
     }
 }
 
