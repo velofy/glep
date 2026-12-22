@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://glep.velofy.co/">Website</a> ·
   <a href="https://velofy.co/glep/">Documentation</a> ·
   <a href="https://velofy.co/glep/installation/">Installation</a> ·
   <a href="https://github.com/velofy/glep/blob/main/CHANGELOG.md">Changelog</a> ·
