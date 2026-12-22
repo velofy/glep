@@ -1,0 +1,27 @@
+# glep
+
+> glep is a command-line code search that takes ripgrep’s flags. `glep index` records which three-byte pieces each file contains, so a search opens only files that could match, then searches those in full. Results are the same as searching everything.
+
+Install: `pip install glep` or `cargo install glep`. Free, MIT licence, made by Velofy.
+
+## Documentation
+
+- [Overview](https://velofy.co/glep/)
+- [Benchmarks](https://velofy.co/glep/benchmarks/)
+- [Changelog](https://velofy.co/glep/changelog/)
+- [Using glep with Claude Code](https://velofy.co/glep/claude-code/)
+- [CLI reference](https://velofy.co/glep/cli-reference/)
+- [Searching file contents](https://velofy.co/glep/content-search/)
+- [Using glep with Cursor](https://velofy.co/glep/cursor/)
+- [Worked examples](https://velofy.co/glep/examples/)
+- [Listing files by name](https://velofy.co/glep/file-search/)
+- [How it works](https://velofy.co/glep/how-it-works/)
+- [Indexing and freshness](https://velofy.co/glep/indexing/)
+- [Installation](https://velofy.co/glep/installation/)
+- [Output formats](https://velofy.co/glep/output-formats/)
+- [Quickstart](https://velofy.co/glep/quickstart/)
+- [Troubleshooting and limits](https://velofy.co/glep/troubleshooting/)
+
+## Source
+
+- [velofy/glep](https://github.com/velofy/glep)
