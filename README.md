@@ -160,3 +160,5 @@ CI also rejects em dash and en dash characters anywhere in the repository.
 ## License
 
 MIT. See [LICENSE](https://github.com/velofy/glep/blob/main/LICENSE).
+
+Made by [Velofy](https://velofy.co/). Co-founder: [Anish Kr Singh](https://anishfyi.com/).
